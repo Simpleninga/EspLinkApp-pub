@@ -2,11 +2,12 @@
 // 为什么放原生：WKWebView 里的麦克风 / AudioContext 只认点击手势、会被静音键掐掉、开着麦声音走听筒、一切后台就停
 // （用户反馈：苹果小芽收不到音、朗读没声音、锁屏后断）。这里用 AVAudioEngine：声音会话 playAndRecord + 默认外放，不受静音键影响，
 // Info.plist 的 UIBackgroundModes=audio 让通话时锁屏照样收音；Claude 干活时开着「后台运行」就放一段静音保活，做完弹本地通知。
-// 网页那边：Capacitor.registerPlugin("Link")，方法 start / stop / send / ptt / live / spStop / bg / perm / status / pick / fileAct，事件 msg / conn / lv / sp / live / resume / aec
+// 网页那边：Capacitor.registerPlugin("Link")，方法 start / stop / send / ptt / live / spStop / bg / perm / status / pick / fileAct / saveImg，事件 msg / conn / lv / sp / live / resume / aec
 
 import ActivityKit
 import AVFoundation
 import Capacitor
+import Photos
 import PhotosUI
 import Speech
 import UIKit
@@ -38,6 +39,7 @@ public class LinkPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "pick", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "takeTarget", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "fileAct", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "saveImg", returnType: CAPPluginReturnPromise),
     ]
     let L = LinkEngine.shared
 
@@ -189,6 +191,111 @@ public class LinkPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.resolve(["ok": true])
             }
         }.resume()
+    }
+
+    // 保存图片到系统相册（2026-12-04，安装包 v10。用户：长按图片直接保存到相册，而不是跳转到浏览器去下载）：
+    // 原生下载原图后直接用 PHPhotoLibrary 写入相册（保留原格式、EXIF、透明通道与动图，不跳 Safari）；若格式被 PHAssetCreationRequest 拒收则退回 UIImage 写入。
+    // Info.plist v8 起已声明 NSPhotoLibraryAddUsageDescription。参数 url、name；成功回 {ok}，出错 reject 一句中文
+    @objc func saveImg(_ call: CAPPluginCall) {
+        guard let rawUrl = call.getString("url")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let u = URL(string: rawUrl) else { call.reject("图片地址不对"); return }
+        let rawName = (call.getString("name") ?? "")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let imgExts: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "avif", "ico"]
+        func pickExt(_ s: String?) -> String? {
+            guard let e = s?.lowercased(), imgExts.contains(e) else { return nil }
+            return e
+        }
+        func saveFileToPhotos(_ dst: URL, originalName: String) {
+            let fm = FileManager.default
+            let sz = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if sz <= 0 {
+                try? fm.removeItem(at: dst)
+                call.reject("图片内容为空")
+                return
+            }
+            let opts = PHAssetResourceCreationOptions()
+            opts.originalFilename = originalName
+            opts.shouldMoveFile = false
+            PHPhotoLibrary.shared().performChanges({
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, fileURL: dst, options: opts)
+            }) { ok, perr in
+                if ok {
+                    try? FileManager.default.removeItem(at: dst)
+                    call.resolve(["ok": true])
+                    return
+                }
+                if let img = UIImage(contentsOfFile: dst.path) {
+                    PHPhotoLibrary.shared().performChanges({
+                        PHAssetChangeRequest.creationRequestForAsset(from: img)
+                    }) { ok2, perr2 in
+                        try? FileManager.default.removeItem(at: dst)
+                        if ok2 { call.resolve(["ok": true]) }
+                        else { call.reject("保存失败：" + (perr2?.localizedDescription ?? "相册写入出错")) }
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: dst)
+                    call.reject("保存失败：" + (perr?.localizedDescription ?? "图片格式不支持"))
+                }
+            }
+        }
+        func proceed() {
+            let fm = FileManager.default
+            if u.scheme?.lowercased() == "data" {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard let data = try? Data(contentsOf: u), !data.isEmpty else { call.reject("图片数据读不出来"); return }
+                    var mime: String? = nil
+                    if let comma = rawUrl.firstIndex(of: ","), rawUrl.lowercased().hasPrefix("data:") {
+                        let meta = rawUrl[rawUrl.index(rawUrl.startIndex, offsetBy: 5)..<comma]
+                        let m = String(meta.split(separator: ";").first ?? "")
+                        if !m.isEmpty { mime = m }
+                    }
+                    let ext = pickExt((rawName as NSString).pathExtension)
+                        ?? mime.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension }.flatMap { pickExt($0) }
+                        ?? "png"
+                    let finalName = !rawName.isEmpty && pickExt((rawName as NSString).pathExtension) != nil
+                        ? rawName : (rawName.isEmpty ? "小芽图片" : rawName) + "." + ext
+                    let dst = fm.temporaryDirectory.appendingPathComponent("saveimg-\(UUID().uuidString).\(ext)")
+                    do { try data.write(to: dst) } catch { call.reject("存不下：" + error.localizedDescription); return }
+                    saveFileToPhotos(dst, originalName: finalName)
+                }
+                return
+            }
+            URLSession.shared.downloadTask(with: u) { tmp, resp, err in
+                if let code = (resp as? HTTPURLResponse)?.statusCode, !(200..<300).contains(code) {
+                    call.reject("服务器回 \(code)"); return
+                }
+                guard let tmp = tmp else {
+                    call.reject("图片下载失败：" + (err?.localizedDescription ?? "")); return
+                }
+                let mime = resp?.mimeType
+                let ext = pickExt((rawName as NSString).pathExtension)
+                    ?? pickExt(((resp?.suggestedFilename ?? "") as NSString).pathExtension)
+                    ?? mime.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension }.flatMap { pickExt($0) }
+                    ?? "jpg"
+                let finalName = !rawName.isEmpty && pickExt((rawName as NSString).pathExtension) != nil
+                    ? rawName : (rawName.isEmpty ? "小芽图片" : rawName) + "." + ext
+                let dst = fm.temporaryDirectory.appendingPathComponent("saveimg-\(UUID().uuidString).\(ext)")
+                do { try fm.moveItem(at: tmp, to: dst) } catch {
+                    call.reject("存不下：" + error.localizedDescription); return
+                }
+                saveFileToPhotos(dst, originalName: finalName)
+            }.resume()
+        }
+        let st = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if st == .authorized || st == .limited {
+            proceed()
+        } else if st == .notDetermined {
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { next in
+                if next == .authorized || next == .limited { proceed() }
+                else { call.reject("没有相册权限，到 设置 > 小芽 > 照片 里允许添加照片") }
+            }
+        } else {
+            call.reject("没有相册权限，到 设置 > 小芽 > 照片 里允许添加照片")
+        }
     }
 }
 
